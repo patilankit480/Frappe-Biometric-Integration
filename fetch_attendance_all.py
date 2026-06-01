@@ -578,7 +578,16 @@ class UnifiedBiometricFetcher:
             
             # 3. Fetch Attendance (Main payload)
             attendance = conn.get_attendance()
-            
+
+            # Drop corrupt future-dated records (e.g. device clock glitch → 2033).
+            # These would otherwise always pass the incremental filter and get
+            # re-pushed to Frappe on every run.
+            now = datetime.now()
+            corrupt = [att for att in attendance if att.timestamp > now]
+            if corrupt:
+                attendance = [att for att in attendance if att.timestamp <= now]
+                print(f"[!] Skipped {len(corrupt)} future-dated (corrupt) record(s) on {ip}.")
+
             if actual_filter:
                 if isinstance(actual_filter, datetime):
                     attendance = [att for att in attendance if att.timestamp > actual_filter]

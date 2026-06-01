@@ -1,0 +1,767 @@
+#!/usr/bin/env python3
+"""
+ZKTeco Unified Fetcher - Auto-Discovery & Attendance Retrieval
+A single-file solution to discover devices on the network and fetch their attendance data
+without manual configuration.
+"""
+
+from zk import ZK, const
+import sys
+import os
+import socket
+from datetime import datetime, timedelta
+import platform
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
+import requests
+import json
+import time
+
+CACHE_FILE = ".discovery_cache.json"
+
+class UnifiedBiometricFetcher:
+    def __init__(self, port=4370, timeout=1.0, password=0, no_push=False):
+        self.port = port
+        self.timeout = timeout
+        self.password = password
+        self.no_push = no_push
+        self.found_devices = []
+        self.print_lock = threading.Lock()
+        self.config = self.load_full_config()
+        self.shift_sync_cache = {}  # Fallback cache for Shift Type sync timestamps
+        self.device_registry = {}   # Primary: devices registered in ERPNext, keyed by serial_number
+        self.discovery_cache = self.load_discovery_cache()
+        self.session = requests.Session()
+        if self.config.get('API_KEY') and self.config.get('API_SECRET'):
+            self.session.headers.update({
+                "Authorization": f"token {self.config['API_KEY']}:{self.config['API_SECRET']}",
+                "Content-Type": "application/json",
+                "Accept": "application/json"
+            })
+            # Increase connection pool size for concurrent pushes
+            adapter = requests.adapters.HTTPAdapter(pool_connections=20, pool_maxsize=20)
+            self.session.mount("http://", adapter)
+            self.session.mount("https://", adapter)
+        # Load device registry from ERPNext — replaces SHIFT_DEVICE_MAP in config.env
+        self.device_registry = self._load_device_registry()
+
+    def _load_device_registry(self):
+        """
+        Fetches all Active Biometric Device Registration records from ERPNext.
+        Returns a dict keyed by serial_number for O(1) lookup during sync.
+        Falls back to empty dict if ERPNext is unreachable (tool still works via SHIFT_DEVICE_MAP).
+        """
+        site = self.config.get('FRAPPE_SITE')
+        if not site or not self.config.get('API_KEY'):
+            return {}
+        try:
+            url = f"{site.rstrip('/')}/api/method/tb_hotel_core.tb_hotel_core.api.biometric.get_active_devices"
+            response = self.session.get(url, timeout=10)
+            if response.status_code == 200:
+                devices = response.json().get("message", [])
+                registry = {}
+                for d in devices:
+                    sn = d.get("serial_number") or d.get("name")
+                    if sn:
+                        registry[sn] = d
+                print(f"[*] Loaded {len(registry)} device(s) from ERPNext registry.")
+                return registry
+            else:
+                print(f"[!] ERPNext device registry returned HTTP {response.status_code}. Using config.env fallback.")
+        except Exception as e:
+            print(f"[!] Could not load ERPNext device registry: {e}. Using config.env fallback.")
+        return {}
+
+    def update_device_sync_status(self, serial_number, timestamp, error=None):
+        """
+        Updates last_sync and sync_error on the Biometric Device Registration record in ERPNext.
+        Called after each successful device sync. Replaces the Shift Type update.
+        """
+        site = self.config.get('FRAPPE_SITE')
+        if not site:
+            return False
+        try:
+            url = f"{site.rstrip('/')}/api/method/tb_hotel_core.tb_hotel_core.api.biometric.update_sync_status"
+            payload = {
+                "serial_number": serial_number,
+                "last_sync": str(timestamp),
+                "error": error or ""
+            }
+            response = self.session.post(url, json=payload, timeout=10)
+            if response.status_code == 200:
+                print(f"[*] Updated last_sync for device {serial_number} → {timestamp}")
+                return True
+            else:
+                print(f"[!] Failed to update device sync status: HTTP {response.status_code}")
+        except Exception as e:
+            print(f"[!] Error updating device sync status: {e}")
+        return False
+
+    def _get_employee_from_registry(self, sn, user_id):
+        """
+        Looks up the ERPNext Employee ID for a given ZK device user_id by checking
+        the Employee Device Mapping child table stored in device_registry.
+        Returns employee name string, or None if not mapped.
+        """
+        mappings = self.device_registry.get(sn, {}).get("employee_mappings", [])
+        user_id_str = str(user_id)
+        for m in mappings:
+            if str(m.get("attendance_device_id", "")) == user_id_str:
+                return m.get("employee")
+        return None
+
+    def push_checkin_with_known_employee(self, att, device_sn, device_id, employee_id):
+        """
+        Creates an Employee Checkin record directly using a known employee ID.
+        Used when the registry path resolves the employee — no Employee doctype
+        field lookup is performed at all.
+        """
+        site = self.config.get('FRAPPE_SITE')
+        if not site:
+            return False, "Config Missing (Site)"
+
+        in_values = [0, 3, 4]
+        out_values = [1, 2, 5]
+        if att.status in in_values:
+            log_type = "IN"
+        elif att.status in out_values:
+            log_type = "OUT"
+        else:
+            log_type = ""
+
+        device_id_str = f"{device_id} (SN:{device_sn})" if device_id and device_id != "N/A" else device_sn
+
+        payload = {
+            "employee": employee_id,
+            "log_type": log_type,
+            "time": str(att.timestamp),
+            "device_id": device_id_str,
+            "plugin_name": "ZK-Biometric-Tool"
+        }
+
+        try:
+            url = f"{site.rstrip('/')}/api/resource/Employee Checkin"
+            response = self.session.post(url, json=payload, timeout=10)
+            if response.status_code in [200, 201]:
+                return True, "Success"
+            err_msg = f"HTTP {response.status_code}"
+            try:
+                server_msgs = response.json().get('_server_messages', '[]')
+                if isinstance(server_msgs, str):
+                    msgs = json.loads(server_msgs)
+                    err_msg = msgs[0].get('message', err_msg) if msgs else err_msg
+            except Exception:
+                pass
+            return False, err_msg
+        except Exception as e:
+            return False, str(e)[:30]
+
+    def get_local_subnets(self):
+        subnets = set()
+        try:
+            import psutil
+            for iface, addrs in psutil.net_if_addrs().items():
+                for addr in addrs:
+                    if addr.family == socket.AF_INET and not addr.address.startswith("127."):
+                        subnets.add(".".join(addr.address.split(".")[:3]))
+        except ImportError:
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                s.connect(("8.8.8.8", 80))
+                subnets.add(".".join(s.getsockname()[0].split(".")[:3]))
+                s.close()
+            except Exception:
+                pass
+        for entry in self.config.get('EXTRA_SUBNETS', '').split(','):
+            entry = entry.strip().rstrip('.')
+            if entry:
+                subnets.add(entry)
+        if not subnets:
+            subnets = {"192.168.1", "192.168.0"}
+        print(f"[*] Detected subnets to scan: {', '.join(sorted(subnets))}")
+        return list(subnets)
+
+    def check_port(self, ip, port):
+        """Checks if a port is open with a more generous timeout"""
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.settimeout(1.5) # Increased for higher reliability on busy networks
+                return s.connect_ex((ip, port)) == 0
+        except:
+            return False
+
+    def load_full_config(self):
+        """Loads all configuration from config.env"""
+        config = {
+            'DEVICE_IP': None,
+            'FRAPPE_SITE': None,
+            'API_KEY': None,
+            'API_SECRET': None,
+            'SHIFT_TYPE': None,
+            'SHIFT_DEVICE_MAP': {},
+            'USER_MAP': {},
+            'EXTRA_SUBNETS': ''
+        }
+        try:
+            env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.env")
+            if os.path.exists(env_path):
+                with open(env_path, 'r') as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line or line.startswith("#"):
+                            continue
+                        if "=" in line:
+                            key, val = line.split("=", 1)
+                            key = key.strip()
+                            val = val.strip().strip('"').strip("'")
+                            if key == 'USER_MAP' or key == 'SHIFT_DEVICE_MAP':
+                                try:
+                                    config[key] = json.loads(val)
+                                except json.JSONDecodeError as e:
+                                    print(f"[!] WARNING: Failed to parse {key} as JSON: {e}")
+                                    print(f"[!] Check config.env for trailing commas or invalid syntax in {key}")
+                            else:
+                                config[key] = val
+        except Exception as e:
+            print(f"[!] Error loading config: {e}")
+        return config
+
+    def load_config_ip(self):
+        """Backward compatibility for discovery logic"""
+        return self.config.get('DEVICE_IP')
+
+    def get_shifts_for_device(self, device_sn, device_id=None):
+        """Returns ALL shift types mapped to a device SN or Device ID, or [default shift type]"""
+        mapping = self.config.get('SHIFT_DEVICE_MAP', {})
+        device_id_str = str(device_id) if device_id is not None else None
+        matched = []
+        for shift_name, identifiers in mapping.items():
+            if device_sn in identifiers or (device_id_str and device_id_str in identifiers):
+                matched.append(shift_name)
+        if matched:
+            return matched
+        default = self.config.get('SHIFT_TYPE')
+        return [default] if default else []
+
+    def push_to_frappe(self, att, device_sn, device_id):
+        """Pushes a single attendance record to Frappe using the standard HRMS method"""
+        site = self.config.get('FRAPPE_SITE')
+        api_key = self.config.get('API_KEY')
+        api_secret = self.config.get('API_SECRET')
+
+        if not site or not api_key or not api_secret:
+            return False, "Config Missing (Site/Keys)"
+
+        # Mapping ZK Punch Types to ERPNext IN/OUT
+        # 0: Check-In, 1: Check-Out, 4: OT-In, 5: OT-Out
+        # We'll follow the reference script logic
+        in_values = [0, 3, 4]
+        out_values = [1, 2, 5]
+        
+        if att.status in in_values:
+            log_type = "IN"
+        elif att.status in out_values:
+            log_type = "OUT"
+        else:
+            # If log type is not recognized or machine returns empty/None
+            log_type = ""
+
+        # Combine Machine ID and Serial Number as requested
+        device_id_str = f"{device_id} (SN:{device_sn})" if device_id and device_id != "N/A" else device_sn
+
+        # Standard HRMS payload
+        payload = {
+            "employee_field_value": str(att.user_id),
+            "timestamp": str(att.timestamp),
+            "device_id": device_id_str,
+            "log_type": ""
+        }
+
+
+        # Try hrms prefix first (v14+), then erpnext (v13-)
+        methods = [
+            "hrms.hr.doctype.employee_checkin.employee_checkin.add_log_based_on_employee_field",
+            "erpnext.hr.doctype.employee_checkin.employee_checkin.add_log_based_on_employee_field"
+        ]
+
+        last_err = "Unknown Error"
+        for method in methods:
+            try:
+                url = f"{site.rstrip('/')}/api/method/{method}"
+                response = self.session.post(url, json=payload, timeout=10)
+                
+                if response.status_code == 200:
+                    return True, "Success"
+                
+                if response.status_code == 404:
+                    continue # Try next method
+                
+                # If it's a 403 or 500, we might want to see the error message
+                try:
+                    error_data = response.json()
+                    if '_server_messages' in error_data:
+                        msgs = json.loads(error_data['_server_messages'])
+                        last_err = msgs[0].get('message', f"HTTP {response.status_code}")
+                    else:
+                        last_err = f"HTTP {response.status_code}"
+                except:
+                    last_err = f"HTTP {response.status_code}"
+                    
+            except Exception as e:
+                last_err = str(e)
+                continue
+
+        # If all methods fail or return errors, try fallback
+        return self.push_to_frappe_fallback(att, device_sn, device_id)
+
+    def push_to_frappe_fallback(self, att, device_sn, device_id):
+        """Fallback that looks up Employee first and then inserts Checkin"""
+        site = self.config.get('FRAPPE_SITE')
+        fieldname = self.config.get('FRAPPE_EMPLOYEE_FIELD', 'attendance_device_id')
+        
+        try:
+            # 1. Lookup employee ID
+            url_lookup = f"{site.rstrip('/')}/api/resource/Employee"
+            params = {
+                "filters": json.dumps([[fieldname, "=", str(att.user_id)]]),
+                "fields": json.dumps(["name"])
+            }
+            res_lookup = self.session.get(url_lookup, params=params, timeout=10)
+            
+            if res_lookup.status_code != 200:
+                return False, f"Lookup HTTP {res_lookup.status_code}"
+                
+            data = res_lookup.json().get("data", [])
+            if not data:
+                return False, f"Not Found: {fieldname}={att.user_id}"
+            
+            employee_id = data[0]["name"]
+            
+            # 2. Create Checkin
+            url_checkin = f"{site.rstrip('/')}/api/resource/Employee Checkin"
+            # Combine Machine ID and Serial Number
+            device_id_str = f"{device_id} (SN:{device_sn})" if device_id and device_id != "N/A" else device_sn
+
+            checkin_payload = {
+                "employee": employee_id,
+                "log_type": "",
+                "time": str(att.timestamp),
+                "device_id": device_id_str,
+                "plugin_name": "ZK-Biometric-Tool"
+            }
+            
+            res_checkin = self.session.post(url_checkin, data=json.dumps(checkin_payload), timeout=10)
+            
+            if res_checkin.status_code in [200, 201]:
+                return True, "Success (Manual)"
+            
+            # If manual insert fails, get the error message from Frappe
+            err_msg = "Unknown Error"
+            try:
+                server_msgs = res_checkin.json().get('_server_messages', '[]')
+                if isinstance(server_msgs, str):
+                    msgs = json.loads(server_msgs)
+                    err_msg = msgs[0].get('message', 'No msg') if msgs else "Empty server msgs"
+                else:
+                    err_msg = f"HTTP {res_checkin.status_code}"
+            except:
+                err_msg = f"HTTP {res_checkin.status_code}"
+                
+            return False, f"Push Fail: {err_msg[:20]}"
+            
+        except Exception as e:
+            return False, f"Fallback Exception: {str(e)[:20]}"
+
+    def get_last_sync_from_erpnext(self, shift_type):
+        """Fetches the last_sync_of_checkin from the specified Shift Type in ERPNext"""
+        site = self.config.get('FRAPPE_SITE')
+        if not site:
+            return None
+        
+        # Check local run cache first
+        if shift_type in self.shift_sync_cache:
+            return self.shift_sync_cache[shift_type]
+        
+        try:
+            url = f"{site.rstrip('/')}/api/resource/Shift Type/{shift_type}"
+            response = self.session.get(url, timeout=10)
+            if response.status_code == 200:
+                data = response.json().get("data", {})
+                last_sync = data.get("last_sync_of_checkin")
+                if last_sync:
+                    try:
+                        dt = datetime.strptime(last_sync.split('.')[0], "%Y-%m-%d %H:%M:%S")
+                        self.shift_sync_cache[shift_type] = dt
+                        return dt
+                    except:
+                        return None
+            return None
+        except Exception as e:
+            print(f"[!] Error fetching last sync from ERPNext: {e}")
+            return None
+
+    def update_last_sync_in_erpnext(self, shift_type, timestamp):
+        """Updates the last_sync_of_checkin field in ERPNext for the specified Shift Type"""
+        site = self.config.get('FRAPPE_SITE')
+        if not site or not timestamp:
+            return False
+            
+        try:
+            url = f"{site.rstrip('/')}/api/resource/Shift Type/{shift_type}"
+            payload = {"last_sync_of_checkin": str(timestamp)}
+            response = self.session.put(url, json=payload, timeout=10)
+            if response.status_code == 200:
+                print(f"[*] Updated last_sync_of_checkin for {shift_type} to {timestamp}")
+                return True
+            else:
+                print(f"[!] Failed to update Shift Type sync: HTTP {response.status_code}")
+                return False
+        except Exception as e:
+            print(f"[!] Error updating last sync in ERPNext: {e}")
+            return False
+
+    def load_discovery_cache(self):
+        """Loads previously found IPs to speed up recurring runs"""
+        try:
+            env_dir = os.path.dirname(os.path.abspath(__file__))
+            cache_path = os.path.join(env_dir, CACHE_FILE)
+            if os.path.exists(cache_path):
+                with open(cache_path, 'r') as f:
+                    return json.load(f)
+        except: pass
+        return []
+
+    def save_discovery_cache(self, ips):
+        """Saves current active IPs to cache"""
+        try:
+            env_dir = os.path.dirname(os.path.abspath(__file__))
+            cache_path = os.path.join(env_dir, CACHE_FILE)
+            with open(cache_path, 'w') as f:
+                json.dump(list(set(ips)), f)
+        except: pass
+
+    def discover_and_fetch(self, subnets, date_filter):
+        """Scans the network and fetches data immediately using concurrency"""
+        configured_ip = self.load_config_ip()
+        found_ips = []
+        
+        # 1. Try Configured IP
+        if configured_ip:
+            print(f"[*] Checking priority IP from config: {configured_ip}...")
+            if self.check_port(configured_ip, self.port):
+                found_ips.append(configured_ip)
+
+        # 2. Try Discovery Cache
+        if not found_ips and self.discovery_cache:
+            print(f"[*] Checking {len(self.discovery_cache)} previously discovered devices...")
+            with ThreadPoolExecutor(max_workers=min(len(self.discovery_cache), 50)) as executor:
+                future_to_ip = {executor.submit(self.check_port, ip, self.port): ip for ip in self.discovery_cache if ip != configured_ip}
+                for future in as_completed(future_to_ip):
+                    if future.result():
+                        found_ips.append(future_to_ip[future])
+            
+            if found_ips:
+                print(f"[+] Found {len(found_ips)} devices via cache.")
+
+        # 3. Full Network Scan (Only if no devices found or explicitly requested)
+        if not found_ips:
+            print(f"[*] Cache empty or no devices found. Starting full auto-discovery on subnets: {', '.join(subnets)}...")
+            all_ips = []
+            for subnet in subnets:
+                for i in range(1, 255):
+                    all_ips.append(f"{subnet}.{i}")
+
+            # Use ThreadPoolExecutor for fast scanning
+            max_workers = 100
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                future_to_ip = {executor.submit(self.check_port, ip, self.port): ip for ip in all_ips}
+                scanned_count = 0
+                for future in as_completed(future_to_ip):
+                    ip = future_to_ip[future]
+                    scanned_count += 1
+                    if scanned_count % 50 == 0:
+                        sys.stdout.write(".")
+                        sys.stdout.flush()
+                    try:
+                        if future.result():
+                            found_ips.append(ip)
+                            print(f"\n[+] Found active biometric device at {ip}")
+                    except Exception: pass
+            print("\n[*] Scan complete.")
+
+        if not found_ips:
+            return 0, 0, None
+
+        # Save successful IPs to cache for next run
+        self.save_discovery_cache(found_ips)
+
+        print(f"[*] Processing {len(found_ips)} device(s)...")
+        
+        success_count = 0
+        shift_max_ts = {}  # {shift_name: max_latest_timestamp} — one entry per shift
+
+        with ThreadPoolExecutor(max_workers=min(len(found_ips), 5)) as executor:
+            future_to_fetch = {executor.submit(self.fetch_data_from_device, ip, date_filter, cmd_args=getattr(self, '_current_args', None)): ip for ip in found_ips}
+            for future in as_completed(future_to_fetch):
+                success, latest_ts, dev_shifts = future.result()
+                if success:
+                    success_count += 1
+                    if latest_ts and dev_shifts:
+                        for shift in dev_shifts:
+                            if shift not in shift_max_ts or latest_ts > shift_max_ts[shift]:
+                                shift_max_ts[shift] = latest_ts
+
+        return len(found_ips), success_count, shift_max_ts
+
+    def fetch_data_from_device(self, ip, date_filter=None, cmd_args=None):
+        """Connects to a single device and retrieves all details"""
+        zk = ZK(ip, port=self.port, timeout=5, password=self.password, force_udp=False, ommit_ping=True)
+        conn = None
+        
+        output = []
+        output.append(f"\n{'='*60}")
+        output.append(f"DEVICE PROFILE: {ip}")
+        output.append(f"{'='*60}")
+        
+        try:
+            conn = zk.connect()
+            conn.disable_device()
+            
+            # 1. Get Identifiers (SN and Device ID)
+            try: 
+                sn = conn.get_serialnumber()
+            except: 
+                try: sn = conn.get_sn()
+                except: sn = "N/A"
+
+            # Fetch Device ID (Machine Number)
+            device_id = "N/A"
+            try:
+                cmd_res = conn._ZK__send_command(const.CMD_OPTIONS_RRQ, b'DeviceID\x00', 1024)
+                if cmd_res.get('status'):
+                    device_id = conn._ZK__data.split(b'=', 1)[-1].split(b'\x00')[0].decode()
+            except:
+                pass
+            
+            # 2. Determine actual date filter using ERPNext device registry (primary)
+            #    or SHIFT_DEVICE_MAP fallback (legacy).
+            actual_filter = date_filter
+            is_explicit_date = cmd_args and (cmd_args.today or cmd_args.all or cmd_args.yesterday)
+            using_registry = sn in self.device_registry
+            device_shifts = []  # Populated only in legacy (non-registry) path
+
+            if not is_explicit_date:
+                if using_registry:
+                    # PRIMARY PATH — use last_sync from Biometric Device Registration
+                    last_sync_str = self.device_registry[sn].get("last_sync")
+                    if last_sync_str:
+                        try:
+                            actual_filter = datetime.strptime(last_sync_str.split('.')[0], "%Y-%m-%d %H:%M:%S")
+                            print(f"[*] [{sn}] Using device registry last_sync: {actual_filter}")
+                        except ValueError:
+                            actual_filter = None
+                    else:
+                        actual_filter = None  # Never synced — fetch all
+                        print(f"[!] [{sn}] Device has never been synced. Fetching ALL records.")
+                else:
+                    # LEGACY FALLBACK — use earliest last_sync_of_checkin from Shift Types
+                    device_shifts = self.get_shifts_for_device(sn, device_id)
+                    if device_shifts:
+                        earliest_sync = None
+                        for shift in device_shifts:
+                            ts = self.get_last_sync_from_erpnext(shift)
+                            if ts is not None:
+                                if earliest_sync is None or ts < earliest_sync:
+                                    earliest_sync = ts
+                        if earliest_sync is not None:
+                            actual_filter = earliest_sync
+                            print(f"[*] [{sn}] [legacy] Using earliest last_sync across {len(device_shifts)} shift(s): {earliest_sync}")
+                        else:
+                            actual_filter = None
+                            print(f"[!] [{sn}] [legacy] No last_sync found. Fetching ALL records.")
+                    else:
+                        device_shifts = []
+            
+            # 3. Fetch Attendance (Main payload)
+            attendance = conn.get_attendance()
+            
+            if actual_filter:
+                if isinstance(actual_filter, datetime):
+                    attendance = [att for att in attendance if att.timestamp > actual_filter]
+                else:
+                    attendance = [att for att in attendance if att.timestamp.date() == actual_filter]
+            
+            # 4. ONLY if new records found, fetch metadata (Additional info)
+            latest_timestamp = None  # Initialize before block so return always has a value
+            if attendance:
+                # Fetch Device Info
+                info = {'SN': sn, 'Device ID': device_id}
+                try: info['Name'] = conn.get_device_name()
+                except: info['Name'] = "N/A"
+                try: info['Firmware'] = conn.get_firmware_version()
+                except: info['Firmware'] = "N/A"
+                try: info['Platform'] = conn.get_platform()
+                except: info['Platform'] = "N/A"
+                try: info['MAC'] = conn.get_mac()
+                except: info['MAC'] = "N/A"
+
+                output.append(f"[*] Found {len(attendance)} new records. Fetching metadata for {ip}...")
+                for k, v in info.items():
+                    output.append(f"    - {k:<10}: {v}")
+
+                # Fetch Users (Only if needed for display)
+                users = conn.get_users()
+                user_map = {u.user_id: u.name for u in users}
+                
+                output.append("\n    " + "-"*75)
+                header = f"    {'User ID':<10} | {'Name':<25} | {'Timestamp':<25} | {'Status'}"
+                if not self.no_push:
+                    header += " | {'Frappe Push'}"
+                output.append(header)
+                output.append("    " + "-"*75)
+
+                for att in attendance:
+                    u_name = user_map.get(att.user_id, "Unknown")
+                    in_values = [0, 3, 4]
+                    out_values = [1, 2, 5]
+                    if att.status in in_values:
+                        status_label = "IN"
+                    elif att.status in out_values:
+                        status_label = "OUT"
+                    else:
+                        status_label = ""
+                    row = f"    {att.user_id:<10} | {u_name[:25]:<25} | {str(att.timestamp):<25} | {status_label:<8}"
+                    
+                    if not self.no_push:
+                        if using_registry:
+                            # PRIMARY: resolve employee from Device Mapping child table only
+                            employee_id = self._get_employee_from_registry(sn, att.user_id)
+                            if employee_id:
+                                success, msg = self.push_checkin_with_known_employee(
+                                    att, sn, device_id, employee_id
+                                )
+                            else:
+                                success, msg = False, "Not in mapping table"
+                        else:
+                            # LEGACY: resolve employee via Employee doctype field
+                            success, msg = self.push_to_frappe(att, sn, device_id)
+                        if success:
+                            push_status = "OK"
+                            if not latest_timestamp or att.timestamp > latest_timestamp:
+                                latest_timestamp = att.timestamp
+                        else:
+                            push_status = f"Fail: {msg[:15]}..."
+                        row += f" | {push_status}"
+                    output.append(row)
+                
+                output.append("    " + "-"*75)
+
+            # Thread-safe printing
+            if output:
+                with self.print_lock:
+                    print("\n".join(output))
+
+            # Post-push sync update
+            if not self.no_push and latest_timestamp:
+                if using_registry:
+                    # PRIMARY PATH — update Biometric Device Registration record
+                    self.update_device_sync_status(sn, latest_timestamp)
+                    return True, latest_timestamp, []  # No Shift Type update needed
+                # LEGACY PATH — return device_shifts so main() updates Shift Type(s)
+            return True, latest_timestamp, device_shifts if not using_registry else []
+
+        except Exception as e:
+            with self.print_lock:
+                print(f"[!] Error processing {ip}: {e}")
+            return False, None, []
+        finally:
+            if conn:
+                try: conn.enable_device()
+                except: pass
+                conn.disconnect()
+
+def main():
+    parser = argparse.ArgumentParser(description="Unified ZKTeco Auto-Fetch Tool")
+    parser.add_argument('--ip', type=str, help='Directly connect to this IP (skips discovery)')
+    parser.add_argument('--today', action='store_true', help='Fetch only today\'s attendance')
+    parser.add_argument('--yesterday', action='store_true', help='Fetch only yesterday\'s attendance')
+    parser.add_argument('--all', action='store_true', help='Fetch all attendance records')
+    parser.add_argument('--no-push', action='store_true', help='Do NOT push data to Frappe (local view only)')
+    parser.add_argument('--shift-type', type=str, help='Sync based on this Shift Type in ERPNext')
+    args = parser.parse_args()
+
+    # Create fetcher first to access config
+    fetcher = UnifiedBiometricFetcher(no_push=args.no_push)
+    fetcher._current_args = args # Store args for thread pool use
+    
+    # Determine shift type from arg or config
+    shift_type = args.shift_type or fetcher.config.get('SHIFT_TYPE')
+
+    # Determine date filter
+    date_filter = None
+    if shift_type:
+        print(f"[*] Syncing based on Shift Type: {shift_type}")
+        date_filter = fetcher.get_last_sync_from_erpnext(shift_type)
+        if date_filter:
+            print(f"[*] Last Sync Timestamp: {date_filter}")
+        else:
+            print(f"[!] No previous sync found for {shift_type}. Fetching ALL logs.")
+    elif args.yesterday:
+        date_filter = (datetime.now() - timedelta(days=1)).date()
+        print(f"[*] Filtering for: YESTERDAY ({date_filter})")
+    elif args.today:
+        date_filter = datetime.now().date()
+        print("[*] Filtering for: TODAY")
+    elif args.all:
+        date_filter = None
+        print("[*] Filtering for: ALL RECORDS")
+    else:
+        # Default to today (fetch everything from midnight to now)
+        date_filter = datetime.now().date()
+        print(f"[*] Filtering for: TODAY ({date_filter})")
+    
+    no_push = args.no_push
+    if not no_push:
+        # Check if config has required keys if we ARE pushing
+        if not fetcher.config.get('FRAPPE_SITE') or not fetcher.config.get('API_KEY'):
+            print("[!] Warning: Config missing Frappe keys. Defaulting to --no-push mode.")
+            no_push = True
+    
+    # Update fetcher if no_push was changed
+    fetcher.no_push = no_push
+    
+    # 1. Start discovery and immediate fetching
+    if args.ip:
+        print(f"[*] Using direct IP: {args.ip}")
+        total_found = 1
+        success, latest_ts, dev_shifts = fetcher.fetch_data_from_device(args.ip, date_filter, cmd_args=args)
+        success_count = 1 if success else 0
+        shift_max_ts = {}
+        if success and latest_ts and dev_shifts:
+            for shift in dev_shifts:
+                shift_max_ts[shift] = latest_ts
+    else:
+        subnets = fetcher.get_local_subnets()
+        total_found, success_count, shift_max_ts = fetcher.discover_and_fetch(subnets, date_filter)
+
+    if total_found == 0:
+        print("\n[!] No devices discovered. Ensure you are on the same network as the devices.")
+        return
+
+    # Update each Shift Type with its own max timestamp — prevents backward movement
+    if not no_push and shift_max_ts:
+        for shift, ts in shift_max_ts.items():
+            fetcher.update_last_sync_in_erpnext(shift, ts)
+
+    print(f"\n{'-'*60}")
+    print(f"COMPLETE: Processed {success_count} / {total_found} discovered devices.")
+    print(f"{'-'*60}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\n[!] Process cancelled by user.")
+        sys.exit(0)

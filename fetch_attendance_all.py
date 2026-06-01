@@ -646,7 +646,7 @@ class UnifiedBiometricFetcher:
                 output.append("\n    " + "-"*75)
                 header = f"    {'User ID':<10} | {'Name':<25} | {'Timestamp':<25} | {'Status'}"
                 if not self.no_push:
-                    header += " | {'Frappe Push'}"
+                    header += " | Frappe Push"
                 output.append(header)
                 output.append("    " + "-"*75)
 

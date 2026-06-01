@@ -656,12 +656,18 @@ class UnifiedBiometricFetcher:
                     print("\n".join(output))
 
             # Post-push sync update
+            # Use the script run time (now) as last_sync — NOT the device event
+            # timestamp. Device clocks can drift or emit corrupt future-dated
+            # records (e.g. 2033), which would poison last_sync and break the
+            # incremental filter on every subsequent run / other PCs.
             if not self.no_push and latest_timestamp:
+                sync_time = datetime.now()
                 if using_registry:
                     # PRIMARY PATH — update Biometric Device Registration record
-                    self.update_device_sync_status(sn, latest_timestamp)
-                    return True, latest_timestamp, []  # No Shift Type update needed
-                # LEGACY PATH — return device_shifts so main() updates Shift Type(s)
+                    self.update_device_sync_status(sn, sync_time)
+                    return True, sync_time, []  # No Shift Type update needed
+                # LEGACY PATH — return script run time so main() updates Shift Type(s)
+                return True, sync_time, device_shifts
             return True, latest_timestamp, device_shifts if not using_registry else []
 
         except Exception as e:

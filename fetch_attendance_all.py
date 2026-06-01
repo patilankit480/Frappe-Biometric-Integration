@@ -173,6 +173,10 @@ class UnifiedBiometricFetcher:
                 s.close()
             except Exception:
                 pass
+        # Cached subnets from previous successful discoveries
+        for subnet in self.discovery_cache.get('subnets', []):
+            if subnet:
+                subnets.add(subnet)
         for entry in self.config.get('EXTRA_SUBNETS', '').split(','):
             entry = entry.strip().rstrip('.')
             if entry:
@@ -428,18 +432,30 @@ class UnifiedBiometricFetcher:
             cache_path = os.path.join(env_dir, CACHE_FILE)
             if os.path.exists(cache_path):
                 with open(cache_path, 'r') as f:
-                    return json.load(f)
-        except: pass
-        return []
+                    data = json.load(f)
+                    if isinstance(data, list):
+                        # Migrate old format
+                        return {'ips': data, 'subnets': list(set(".".join(ip.split(".")[:3]) for ip in data))}
+                    return data
+        except:
+            pass
+        return {'ips': [], 'subnets': []}
 
     def save_discovery_cache(self, ips):
         """Saves current active IPs to cache"""
         try:
             env_dir = os.path.dirname(os.path.abspath(__file__))
             cache_path = os.path.join(env_dir, CACHE_FILE)
+            # Merge new subnets with previously known ones so subnets persist
+            # even if a device is temporarily offline
+            existing = self.discovery_cache.get('subnets', [])
+            new_subnets = [".".join(ip.split(".")[:3]) for ip in ips]
+            merged_subnets = list(set(existing + new_subnets))
+            data = {'ips': list(set(ips)), 'subnets': merged_subnets}
             with open(cache_path, 'w') as f:
-                json.dump(list(set(ips)), f)
-        except: pass
+                json.dump(data, f)
+        except:
+            pass
 
     def discover_and_fetch(self, subnets, date_filter):
         """Scans the network and fetches data immediately using concurrency"""
@@ -453,10 +469,11 @@ class UnifiedBiometricFetcher:
                 found_ips.append(configured_ip)
 
         # 2. Try Discovery Cache
-        if not found_ips and self.discovery_cache:
-            print(f"[*] Checking {len(self.discovery_cache)} previously discovered devices...")
-            with ThreadPoolExecutor(max_workers=min(len(self.discovery_cache), 50)) as executor:
-                future_to_ip = {executor.submit(self.check_port, ip, self.port): ip for ip in self.discovery_cache if ip != configured_ip}
+        cache_ips = self.discovery_cache.get('ips', [])
+        if not found_ips and cache_ips:
+            print(f"[*] Checking {len(cache_ips)} previously discovered devices...")
+            with ThreadPoolExecutor(max_workers=min(len(cache_ips), 50)) as executor:
+                future_to_ip = {executor.submit(self.check_port, ip, self.port): ip for ip in cache_ips if ip != configured_ip}
                 for future in as_completed(future_to_ip):
                     if future.result():
                         found_ips.append(future_to_ip[future])

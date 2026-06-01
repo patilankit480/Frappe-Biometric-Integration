@@ -468,7 +468,19 @@ class UnifiedBiometricFetcher:
             if self.check_port(configured_ip, self.port):
                 found_ips.append(configured_ip)
 
-        # 2. Try Discovery Cache
+        # 2. UDP broadcast discovery (ZK-native, cross-subnet, zero-config)
+        if not found_ips:
+            try:
+                from zk_discover import broadcast_discover
+                print("[*] Broadcasting ZK discovery probe (finds devices on any subnet of this LAN)...")
+                bcast_ips = broadcast_discover(port=self.port, timeout=2.0)
+                if bcast_ips:
+                    print(f"[+] Broadcast found {len(bcast_ips)} device(s): {', '.join(bcast_ips)}")
+                    found_ips.extend(bcast_ips)
+            except Exception as e:
+                print(f"[!] Broadcast discovery skipped: {e}")
+
+        # 3. Try Discovery Cache
         cache_ips = self.discovery_cache.get('ips', [])
         if not found_ips and cache_ips:
             print(f"[*] Checking {len(cache_ips)} previously discovered devices...")

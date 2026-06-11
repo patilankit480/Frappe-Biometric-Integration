@@ -135,7 +135,7 @@ class UnifiedBiometricFetcher:
         payload = {
             "employee": employee_id,
             "log_type": log_type,
-            "time": str(datetime.now()),
+            "time": str(att.timestamp),
             "device_id": device_id_str,
             "plugin_name": "ZK-Biometric-Tool"
         }
@@ -266,7 +266,7 @@ class UnifiedBiometricFetcher:
         # Standard HRMS payload
         payload = {
             "employee_field_value": str(att.user_id),
-            "timestamp": str(datetime.now()),
+            "timestamp": str(att.timestamp),
             "device_id": device_id_str,
             "log_type": ""
         }
@@ -339,7 +339,7 @@ class UnifiedBiometricFetcher:
             checkin_payload = {
                 "employee": employee_id,
                 "log_type": "",
-                "time": str(datetime.now()),
+                "time": str(att.timestamp),
                 "device_id": device_id_str,
                 "plugin_name": "ZK-Biometric-Tool"
             }
@@ -665,18 +665,17 @@ class UnifiedBiometricFetcher:
                     print("\n".join(output))
 
             # Post-push sync update
-            # Use the script run time (now) as last_sync — NOT the device event
-            # timestamp. Device clocks can drift or emit corrupt future-dated
-            # records (e.g. 2033), which would poison last_sync and break the
-            # incremental filter on every subsequent run / other PCs.
+            # last_sync = latest REAL punch timestamp actually pushed. This lives
+            # in the same clock domain as the incremental filter (att.timestamp),
+            # so it can never skip or duplicate records. Future-dated/corrupt
+            # records were already dropped above, so latest_timestamp can never be
+            # poisoned (e.g. a 2033 glitch can no longer reach this value).
             if not self.no_push and latest_timestamp:
-                sync_time = datetime.now()
                 if using_registry:
                     # PRIMARY PATH — update Biometric Device Registration record
-                    self.update_device_sync_status(sn, sync_time)
-                    return True, sync_time, []  # No Shift Type update needed
-                # LEGACY PATH — return script run time so main() updates Shift Type(s)
-                return True, sync_time, device_shifts
+                    self.update_device_sync_status(sn, latest_timestamp)
+                    return True, latest_timestamp, []  # No Shift Type update needed
+                # LEGACY PATH — return device_shifts so main() updates Shift Type(s)
             return True, latest_timestamp, device_shifts if not using_registry else []
 
         except Exception as e:

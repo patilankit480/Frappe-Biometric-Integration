@@ -5,7 +5,7 @@ def test_zk_connection(ip, port=4370, password=0):
     zk = ZK(ip, port=port, timeout=5, password=password, force_udp=False)
     conn = None
     try:
-        print(f"[*] Attemping to connect to ZKTeco device at {ip}:{port} with password {password}...")
+        print(f"[*] Attemping to connect to ZKTeco device at {ip}:{port}...")
         conn = zk.connect()
         print("[+] Connection Successful!")
         

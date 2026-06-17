@@ -2,3 +2,4 @@ pyzk
 requests
 pickledb
 PyQt5
+psutil

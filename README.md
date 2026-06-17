@@ -3,10 +3,20 @@
 A professional utility for automatically discovering and identifying ZKTeco biometric devices within a local network. It handles discovery, identity retrieval, and attendance fetching in one pass.
 
 ##  Features
-- **Auto-Discovery**: Automatic network scanning and device identification.
+- **Zero-Config Discovery**: ZKTeco-native UDP broadcast finds devices on **any IP subnet of the LAN** — no need to know or configure the device's IP range, even when the PC and devices are on different subnets (e.g. PC on `192.168.23.x`, device on `192.168.1.x`).
+- **Multi-Interface Scanning**: Auto-detects every network interface on the PC and remembers subnets where devices were found.
 - **Multi-OS Support**: Optimized for Windows, Linux, and macOS.
 - **ERP Integration**: Pushes attendance logs to Frappe/ERPNext.
 - **Advanced Syncing**: Supports mapping specific devices to individual Shift Types for independent synchronization.
+
+### How discovery works
+On each run the tool tries, in order:
+1. A configured/priority IP (if set).
+2. **UDP broadcast probe** — one packet, finds any ZK device sharing the LAN's broadcast domain regardless of IP subnet.
+3. Previously discovered IPs/subnets (cached in `.discovery_cache.json`).
+4. A full TCP scan of every detected + cached + configured subnet (fallback).
+
+Subnets where devices are found are saved automatically, so later runs locate them instantly.
 
 ## 💻 OS-Specific Setup & Usage
 
@@ -83,6 +93,13 @@ Before running the tool in production mode, edit `config.env` to connect to your
 - `FRAPPE_SITE`: Your ERP URL (e.g., `https://your-erp.com`).
 - `API_KEY` & `API_SECRET`: Your User API keys.
 
+### Network / Discovery Config
+- `DEVICE_PORT`: ZKTeco service port (default `4370`).
+- `EXTRA_SUBNETS`: Optional. Comma-separated subnet prefixes to force-scan when broadcast is blocked on the network. Usually **not needed** — broadcast discovery handles cross-subnet automatically. Example:
+  ```bash
+  EXTRA_SUBNETS=192.168.1,10.0.0
+  ```
+
 ### Advanced Shift-Device Mapping
 To support multiple devices or machines running simultaneously, map Serial Numbers or Device IDs (Machine Number) to Shift Types:
 ```bash
@@ -137,7 +154,22 @@ To keep your attendance data synced automatically, you can set up a scheduled ta
 
 ## ❓ Troubleshooting
 
-- **No devices discovered**: Ensure your computer is on the same local network as the devices.
+- **No devices discovered**: Run the standalone discovery probe to diagnose:
+  ```bash
+  python3 zk_discover.py
+  ```
+  - **Finds the device** → discovery works; the main tool will use it.
+  - **Finds nothing, but PC and device are on different IP ranges** → broadcast may be blocked, or there is no route back from the device's subnet to the PC. Two fixes:
+    1. Add the device subnet to `EXTRA_SUBNETS` in `config.env` (works if a route exists).
+    2. **Guaranteed fix** — give the PC a second IP in the device's subnet so they share one subnet:
+       ```bash
+       # Windows (admin):
+       netsh interface ipv4 add address "Ethernet" 192.168.1.250 255.255.255.0
+       # Linux:
+       sudo ip addr add 192.168.1.250/24 dev eth0
+       # macOS:
+       sudo ifconfig en0 alias 192.168.1.250 255.255.255.0
+       ```
 - **Connection Timeout**: The device might be busy or the network is unstable. Try running the command again.
 - **Multi-Machine Sync**: If running from multiple locations, ensure each machine manages different devices/shifts via `SHIFT_DEVICE_MAP`.
 - **Duplicate Processes**: On Linux/macOS, `flock` handles this. On Windows, ensure the Task Scheduler "Do not start a new instance" setting is checked.

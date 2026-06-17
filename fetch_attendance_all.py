@@ -158,23 +158,33 @@ class UnifiedBiometricFetcher:
             return False, str(e)[:30]
 
     def get_local_subnets(self):
-        """Attempts to detect local subnets beyond the default ones"""
-        subnets = ["192.168.1", "192.168.0"]
+        subnets = set()
         try:
-            # Get local IP to guess the subnet
-            # We connect to a public IP; this doesn't actually send data but allows OS to choose correct interface
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.connect(("8.8.8.8", 80))
-            local_ip = s.getsockname()[0]
-            s.close()
-            
-            my_subnet = ".".join(local_ip.split(".")[:-1])
-            if my_subnet and my_subnet not in subnets and not my_subnet.startswith("127."):
-                subnets.append(my_subnet)
-        except Exception:
-            # Fallback for systems without external internet access or restricted networking
-            pass
-        return list(set(subnets))
+            import psutil
+            for iface, addrs in psutil.net_if_addrs().items():
+                for addr in addrs:
+                    if addr.family == socket.AF_INET and not addr.address.startswith("127."):
+                        subnets.add(".".join(addr.address.split(".")[:3]))
+        except ImportError:
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                s.connect(("8.8.8.8", 80))
+                subnets.add(".".join(s.getsockname()[0].split(".")[:3]))
+                s.close()
+            except Exception:
+                pass
+        # Cached subnets from previous successful discoveries
+        for subnet in self.discovery_cache.get('subnets', []):
+            if subnet:
+                subnets.add(subnet)
+        for entry in self.config.get('EXTRA_SUBNETS', '').split(','):
+            entry = entry.strip().rstrip('.')
+            if entry:
+                subnets.add(entry)
+        if not subnets:
+            subnets = {"192.168.1", "192.168.0"}
+        print(f"[*] Detected subnets to scan: {', '.join(sorted(subnets))}")
+        return list(subnets)
 
     def check_port(self, ip, port):
         """Checks if a port is open with a more generous timeout"""
@@ -194,7 +204,8 @@ class UnifiedBiometricFetcher:
             'API_SECRET': None,
             'SHIFT_TYPE': None,
             'SHIFT_DEVICE_MAP': {},
-            'USER_MAP': {}
+            'USER_MAP': {},
+            'EXTRA_SUBNETS': ''
         }
         try:
             env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.env")
@@ -421,18 +432,30 @@ class UnifiedBiometricFetcher:
             cache_path = os.path.join(env_dir, CACHE_FILE)
             if os.path.exists(cache_path):
                 with open(cache_path, 'r') as f:
-                    return json.load(f)
-        except: pass
-        return []
+                    data = json.load(f)
+                    if isinstance(data, list):
+                        # Migrate old format
+                        return {'ips': data, 'subnets': list(set(".".join(ip.split(".")[:3]) for ip in data))}
+                    return data
+        except:
+            pass
+        return {'ips': [], 'subnets': []}
 
     def save_discovery_cache(self, ips):
         """Saves current active IPs to cache"""
         try:
             env_dir = os.path.dirname(os.path.abspath(__file__))
             cache_path = os.path.join(env_dir, CACHE_FILE)
+            # Merge new subnets with previously known ones so subnets persist
+            # even if a device is temporarily offline
+            existing = self.discovery_cache.get('subnets', [])
+            new_subnets = [".".join(ip.split(".")[:3]) for ip in ips]
+            merged_subnets = list(set(existing + new_subnets))
+            data = {'ips': list(set(ips)), 'subnets': merged_subnets}
             with open(cache_path, 'w') as f:
-                json.dump(list(set(ips)), f)
-        except: pass
+                json.dump(data, f)
+        except:
+            pass
 
     def discover_and_fetch(self, subnets, date_filter):
         """Scans the network and fetches data immediately using concurrency"""
@@ -445,11 +468,24 @@ class UnifiedBiometricFetcher:
             if self.check_port(configured_ip, self.port):
                 found_ips.append(configured_ip)
 
-        # 2. Try Discovery Cache
-        if not found_ips and self.discovery_cache:
-            print(f"[*] Checking {len(self.discovery_cache)} previously discovered devices...")
-            with ThreadPoolExecutor(max_workers=min(len(self.discovery_cache), 50)) as executor:
-                future_to_ip = {executor.submit(self.check_port, ip, self.port): ip for ip in self.discovery_cache if ip != configured_ip}
+        # 2. UDP broadcast discovery (ZK-native, cross-subnet, zero-config)
+        if not found_ips:
+            try:
+                from zk_discover import broadcast_discover
+                print("[*] Broadcasting ZK discovery probe (finds devices on any subnet of this LAN)...")
+                bcast_ips = broadcast_discover(port=self.port, timeout=2.0)
+                if bcast_ips:
+                    print(f"[+] Broadcast found {len(bcast_ips)} device(s): {', '.join(bcast_ips)}")
+                    found_ips.extend(bcast_ips)
+            except Exception as e:
+                print(f"[!] Broadcast discovery skipped: {e}")
+
+        # 3. Try Discovery Cache
+        cache_ips = self.discovery_cache.get('ips', [])
+        if not found_ips and cache_ips:
+            print(f"[*] Checking {len(cache_ips)} previously discovered devices...")
+            with ThreadPoolExecutor(max_workers=min(len(cache_ips), 50)) as executor:
+                future_to_ip = {executor.submit(self.check_port, ip, self.port): ip for ip in cache_ips if ip != configured_ip}
                 for future in as_completed(future_to_ip):
                     if future.result():
                         found_ips.append(future_to_ip[future])
@@ -578,7 +614,16 @@ class UnifiedBiometricFetcher:
             
             # 3. Fetch Attendance (Main payload)
             attendance = conn.get_attendance()
-            
+
+            # Drop corrupt future-dated records (e.g. device clock glitch → 2033).
+            # These would otherwise always pass the incremental filter and get
+            # re-pushed to Frappe on every run.
+            now = datetime.now()
+            corrupt = [att for att in attendance if att.timestamp > now]
+            if corrupt:
+                attendance = [att for att in attendance if att.timestamp <= now]
+                print(f"[!] Skipped {len(corrupt)} future-dated (corrupt) record(s) on {ip}.")
+
             if actual_filter:
                 if isinstance(actual_filter, datetime):
                     attendance = [att for att in attendance if att.timestamp > actual_filter]
@@ -610,7 +655,7 @@ class UnifiedBiometricFetcher:
                 output.append("\n    " + "-"*75)
                 header = f"    {'User ID':<10} | {'Name':<25} | {'Timestamp':<25} | {'Status'}"
                 if not self.no_push:
-                    header += " | {'Frappe Push'}"
+                    header += " | Frappe Push"
                 output.append(header)
                 output.append("    " + "-"*75)
 
@@ -656,6 +701,11 @@ class UnifiedBiometricFetcher:
                     print("\n".join(output))
 
             # Post-push sync update
+            # last_sync = latest REAL punch timestamp actually pushed. This lives
+            # in the same clock domain as the incremental filter (att.timestamp),
+            # so it can never skip or duplicate records. Future-dated/corrupt
+            # records were already dropped above, so latest_timestamp can never be
+            # poisoned (e.g. a 2033 glitch can no longer reach this value).
             if not self.no_push and latest_timestamp:
                 if using_registry:
                     # PRIMARY PATH — update Biometric Device Registration record

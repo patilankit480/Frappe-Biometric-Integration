@@ -14,7 +14,7 @@ On each run the tool tries, in order:
 1. A configured/priority IP (if set).
 2. **UDP broadcast probe** — one packet, finds any ZK device sharing the LAN's broadcast domain regardless of IP subnet.
 3. Previously discovered IPs/subnets (cached in `.discovery_cache.json`).
-4. A full TCP scan of every detected + cached + configured subnet (fallback).
+4. A threaded sweep of every detected + cached + configured subnet (fallback). Each host is probed **TCP first, then a ZK UDP `CMD_CONNECT` packet** — ZK terminals are UDP-native and often have TCP disabled, so a TCP-only check silently misses working devices.
 
 Subnets where devices are found are saved automatically, so later runs locate them instantly.
 
@@ -99,6 +99,7 @@ Before running the tool in production mode, edit `config.env` to connect to your
   ```bash
   EXTRA_SUBNETS=192.168.1,10.0.0
   ```
+- `SCAN_PREFIX`: Optional, `24` (default) or `16`. When set to `16`, each `/24` base in `EXTRA_SUBNETS` is expanded to its full `/16` (256 subnets, ~65k hosts) so a device that DHCP-floats into **any** subnet of the LAN is still found. Slower (a few minutes); leave at `24` unless a device keeps changing subnets.
 
 ### Advanced Shift-Device Mapping
 To support multiple devices or machines running simultaneously, map Serial Numbers or Device IDs (Machine Number) to Shift Types:
@@ -149,6 +150,23 @@ To keep your attendance data synced automatically, you can set up a scheduled ta
 3. **Ensure Process Safety**:
    - Go to the **Settings** tab.
    - Under "If the task is already running...", select **Do not start a new instance**.
+
+---
+
+## 📷 Camera / NVR Discovery
+
+The tool can also locate IP cameras / NVRs (ZK, Hikvision, Dahua) on the same network — useful for diagnosing whether a CCTV unit is separate from the biometric terminals. It runs **ONVIF WS-Discovery** plus a TCP sweep of camera ports (`554/RTSP`, `8000`, `37777`, `8899/ONVIF`) and prints a ready-to-use `rtsp://` URL for each responder.
+
+```bash
+# via the main tool
+python3 fetch_attendance_all.py --cameras
+
+# or standalone
+python3 scan_network.py --cameras
+```
+
+> [!NOTE]
+> This is a **separate mode** from biometric discovery — cameras and ZK terminals are scanned independently and never reported as one device.
 
 ---
 

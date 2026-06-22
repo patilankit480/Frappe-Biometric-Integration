@@ -29,6 +29,14 @@ class UnifiedBiometricFetcher:
         self.found_devices = []
         self.print_lock = threading.Lock()
         self.config = self.load_full_config()
+        # Honor DEVICE_PORT from config.env (was previously ignored).
+        try:
+            self.port = int(self.config.get('DEVICE_PORT') or self.port)
+        except (TypeError, ValueError):
+            pass
+        if self.port != 4370:
+            print(f"[!] DEVICE_PORT={self.port} — ZK biometric protocol expects 4370. "
+                  f"Set DEVICE_PORT=4370 if attendance sync fails.")
         self.shift_sync_cache = {}  # Fallback cache for Shift Type sync timestamps
         self.device_registry = {}   # Primary: devices registered in ERPNext, keyed by serial_number
         self.discovery_cache = self.load_discovery_cache()
@@ -182,17 +190,43 @@ class UnifiedBiometricFetcher:
             if entry:
                 subnets.add(entry)
         if not subnets:
-            subnets = {"192.168.1", "192.168.0"}
-        print(f"[*] Detected subnets to scan: {', '.join(sorted(subnets))}")
+            subnets = {"192.168.100", "192.168.0"}
+        # Expand each /24 base to its full /16 when SCAN_PREFIX=16, so a device
+        # that DHCPs into any subnet of the LAN is still enumerated.
+        if str(self.config.get('SCAN_PREFIX', '24')).strip() == '16':
+            expanded = set()
+            for s in subnets:
+                octs = s.split('.')
+                if len(octs) >= 2:
+                    base = '.'.join(octs[:2])
+                    expanded.update(f"{base}.{i}" for i in range(256))
+                else:
+                    expanded.add(s)
+            subnets = expanded
+            print(f"[*] SCAN_PREFIX=16: scanning {len(subnets)} subnets (~{len(subnets)*254} hosts). This takes a few minutes.")
+        else:
+            print(f"[*] Detected subnets to scan: {', '.join(sorted(subnets))}")
         return list(subnets)
 
     def check_port(self, ip, port):
-        """Checks if a port is open with a more generous timeout"""
+        """
+        ZK liveness check. Tries TCP first (instant RST on dead hosts = fast
+        negatives), then a UDP CMD_CONNECT probe. ZK devices are UDP-native and
+        frequently have TCP disabled, so a TCP-only check silently misses a
+        working device — that is the classic 'on the network but not discovered'
+        failure.
+        """
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.settimeout(1.5) # Increased for higher reliability on busy networks
-                return s.connect_ex((ip, port)) == 0
-        except:
+                s.settimeout(1.0)
+                if s.connect_ex((ip, port)) == 0:
+                    return True
+        except Exception:
+            pass
+        try:
+            from zk_discover import zk_probe
+            return zk_probe(ip, port, timeout=0.8)
+        except Exception:
             return False
 
     def load_full_config(self):
@@ -501,8 +535,8 @@ class UnifiedBiometricFetcher:
                 for i in range(1, 255):
                     all_ips.append(f"{subnet}.{i}")
 
-            # Use ThreadPoolExecutor for fast scanning
-            max_workers = 100
+            # Use ThreadPoolExecutor for fast scanning; scale up for /16 sweeps
+            max_workers = 256 if len(all_ips) > 5000 else 100
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 future_to_ip = {executor.submit(self.check_port, ip, self.port): ip for ip in all_ips}
                 scanned_count = 0
@@ -732,7 +766,13 @@ def main():
     parser.add_argument('--all', action='store_true', help='Fetch all attendance records')
     parser.add_argument('--no-push', action='store_true', help='Do NOT push data to Frappe (local view only)')
     parser.add_argument('--shift-type', type=str, help='Sync based on this Shift Type in ERPNext')
+    parser.add_argument('--cameras', action='store_true', help='Discover ZK CCTV cameras/NVRs (ONVIF + RTSP/SDK ports) and exit')
     args = parser.parse_args()
+
+    if args.cameras:
+        from scan_network import scan_cameras
+        scan_cameras()
+        return
 
     # Create fetcher first to access config
     fetcher = UnifiedBiometricFetcher(no_push=args.no_push)

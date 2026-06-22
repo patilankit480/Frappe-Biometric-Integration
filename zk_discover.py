@@ -114,6 +114,31 @@ def broadcast_discover(port=4370, timeout=2.0):
     return list(found.keys())
 
 
+def zk_probe(ip, port=4370, timeout=1.0):
+    """
+    Unicast CMD_CONNECT probe to a single host. Returns True if a genuine ZK
+    device replies.
+
+    ZK devices are UDP-native: their TCP service is often disabled, so a plain
+    TCP port check misses a fully-working device. This UDP probe finds devices
+    regardless of whether TCP is enabled, and works host-by-host (so it covers
+    routed subnets where broadcast replies can't make it back).
+    """
+    packet = _make_connect_packet()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(timeout)
+    try:
+        sock.sendto(packet, (ip, port))
+        data, _addr = sock.recvfrom(1024)
+        if len(data) >= 8 and unpack('<4H', data[:8])[0] in _ZK_REPLY_CODES:
+            return True
+    except OSError:
+        pass
+    finally:
+        sock.close()
+    return False
+
+
 if __name__ == "__main__":
     print("[*] Broadcasting ZK discovery probe...")
     devices = broadcast_discover()

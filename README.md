@@ -1,196 +1,191 @@
 # ZK Biometric Discovery Tool
 
-A professional utility for automatically discovering and identifying ZKTeco biometric devices within a local network. It handles discovery, identity retrieval, and attendance fetching in one pass.
+A professional utility for automatically discovering ZKTeco biometric devices on a local network, fetching attendance records, and syncing them to Frappe/ERPNext with correct punch timestamps.
 
-##  Features
-- **Zero-Config Discovery**: ZKTeco-native UDP broadcast finds devices on **any IP subnet of the LAN** — no need to know or configure the device's IP range, even when the PC and devices are on different subnets (e.g. PC on `192.168.23.x`, device on `192.168.1.x`).
-- **Multi-Interface Scanning**: Auto-detects every network interface on the PC and remembers subnets where devices were found.
-- **Multi-OS Support**: Optimized for Windows, Linux, and macOS.
-- **ERP Integration**: Pushes attendance logs to Frappe/ERPNext.
-- **Advanced Syncing**: Supports mapping specific devices to individual Shift Types for independent synchronization.
+## Features
 
-### How discovery works
-On each run the tool tries, in order:
-1. A configured/priority IP (if set).
-2. **UDP broadcast probe** — one packet, finds any ZK device sharing the LAN's broadcast domain regardless of IP subnet.
-3. Previously discovered IPs/subnets (cached in `.discovery_cache.json`).
-4. A threaded sweep of every detected + cached + configured subnet (fallback). Each host is probed **TCP first, then a ZK UDP `CMD_CONNECT` packet** — ZK terminals are UDP-native and often have TCP disabled, so a TCP-only check silently misses working devices.
-
-Subnets where devices are found are saved automatically, so later runs locate them instantly.
-
-## 💻 OS-Specific Setup & Usage
-
-Select your operating system below for tailored instructions.
+- **Zero-Config Discovery**: ZKTeco-native UDP broadcast finds devices on any IP subnet — no IP configuration needed.
+- **Multi-Interface Scanning**: Auto-detects every network interface and caches subnets where devices are found.
+- **Incremental Sync**: Two sync modes — `local` (last_sync.json per device) or `registry` (ERPNext Biometric Device Registration).
+- **Dedup Protection**: Local SHA-256 cache prevents duplicate Employee Checkins without extra Frappe permissions.
+- **Retry Queue**: Records that fail due to unmapped employees are stored in `pending.json` and retried automatically on the next run.
+- **Structured Logging**: `logs/success.log` and `logs/error.log` with midnight rotation, 30-day retention.
+- **Multi-OS Support**: Windows, Linux, macOS.
 
 ---
 
-### 🪟 Windows (Command Prompt / PowerShell)
+## Quick Start
 
-1.  **Prerequisites**:
-    - Python 3.7+ installed.
-    - Network access to biometric devices (Wi-Fi or LAN).
-2.  **Download/Clone**: Extract the project to a folder (e.g., `C:\zk-tool`).
-3.  **Open Terminal**: Open **Command Prompt** or **PowerShell**.
-4.  **Navigate**: `cd C:\zk-tool`
-5.  **Install Dependencies**:
-    ```cmd
-    pip install -r requirements.txt
-    ```
-6.  **Run the Tool**:
-    ```cmd
-    # Discover devices and view logs
-    python fetch_attendance_all.py
-    ```
+### 1. Configure credentials
 
----
-
-### 🐧 Linux (Ubuntu/Debian)
-
-1.  **Prerequisites**:
-    - Network access to biometric devices (Wi-Fi or LAN).
-2.  **Install Python & Pip**:
-    ```bash
-    sudo apt update && sudo apt install python3 python3-pip
-    ```
-3.  **Navigate to Project**: `cd path/to/zk-biometric-discovery-tool`
-4.  **Install Dependencies**:
-    ```bash
-    pip3 install -r requirements.txt
-    ```
-5.  **Run the Tool**:
-    ```bash
-    # Discover devices and view logs
-    python3 fetch_attendance_all.py
-    ```
-
----
-
-### 🍎 macOS
-
-1.  **Prerequisites**:
-    - Network access to biometric devices (Wi-Fi or LAN).
-2.  **Automated Setup**:
-    ```bash
-    chmod +x setup_mac.sh && ./setup_mac.sh
-    ```
-3.  **Manual Setup** (if automated fails):
-    - Install [Homebrew](https://brew.sh/).
-    - `brew install python`
-    - `pip3 install -r requirements.txt`
-4.  **Run the Tool**:
-    ```bash
-    # Discover devices and view logs
-    python3 fetch_attendance_all.py
-    ```
-
----
-
-## ⚙️ Configuration (`config.env`)
-
-Before running the tool in production mode, edit `config.env` to connect to your ERP and configure device mappings.
-
-### Basic ERP Config
-- `FRAPPE_SITE`: Your ERP URL (e.g., `https://your-erp.com`).
-- `API_KEY` & `API_SECRET`: Your User API keys.
-
-### Network / Discovery Config
-- `DEVICE_PORT`: ZKTeco service port (default `4370`).
-- `EXTRA_SUBNETS`: Optional. Comma-separated subnet prefixes to force-scan when broadcast is blocked on the network. Usually **not needed** — broadcast discovery handles cross-subnet automatically. Example:
-  ```bash
-  EXTRA_SUBNETS=192.168.1,10.0.0
-  ```
-- `SCAN_PREFIX`: Optional, `24` (default) or `16`. When set to `16`, each `/24` base in `EXTRA_SUBNETS` is expanded to its full `/16` (256 subnets, ~65k hosts) so a device that DHCP-floats into **any** subnet of the LAN is still found. Slower (a few minutes); leave at `24` unless a device keeps changing subnets.
-
-### Advanced Shift-Device Mapping
-To support multiple devices or machines running simultaneously, map Serial Numbers or Device IDs (Machine Number) to Shift Types:
 ```bash
-# JSON format: {"Shift Name": ["IDENTIFIER1", "IDENTIFIER2"]}
-SHIFT_DEVICE_MAP='{"General Shift": ["Serial Number" or "Device ID"], "Night Shift": ["Serial Number" or "Device ID"]}'
+cp config.env.example config.env
+chmod 600 config.env   # restrict read access
+```
+
+Edit `config.env` and fill in your values. **Never commit `config.env`** — it is gitignored.
+
+### 2. Install dependencies
+
+```bash
+pip3 install -r requirements.txt
+```
+
+### 3. Run
+
+```bash
+# Sync attendance to ERPNext
+python3 fetch_attendance_all.py
+
+# Dry run — discover devices and show records without pushing
+python3 fetch_attendance_all.py --no-push
 ```
 
 ---
 
-## ⏰ Automation (Running every 30 mins)
+## Configuration (`config.env`)
 
-To keep your attendance data synced automatically, you can set up a scheduled task.
+Copy `config.env.example` to `config.env` and fill in your values.
 
-### 🐧 Linux & 🍎 macOS (using `cron` + `flock`)
+| Variable | Required | Description |
+|---|---|---|
+| `FRAPPE_SITE` | Yes | ERPNext URL — **must be `https://`** |
+| `API_KEY` | Yes | Frappe API key (User → API Access) |
+| `API_SECRET` | Yes | Frappe API secret |
+| `SYNC_MODE` | Yes | `local` or `registry` (see below) |
+| `FRAPPE_EMPLOYEE_FIELD` | local mode only | ERPNext Employee field that stores the biometric user ID (default: `attendance_device_id`) |
+| `DEVICE_PORT` | No | ZKTeco port (default: `4370`) |
+| `EXTRA_SUBNETS` | No | Extra subnets to scan (e.g. `192.168.1,10.0.0`) |
+| `SCAN_PREFIX` | No | `24` (default, fast) or `16` (full /16, slow) |
 
-1. **Find your Python path**:
-   ```bash
-   which python3
-   ```
-2. **Open crontab**:
-   ```bash
-   crontab -e
-   ```
-3. **Add the following line** (Replace `/path/to/tool` with your actual directory):
-   ```bash
-   */30 * * * * flock -n /tmp/zk_biometric.lock -c "cd /path/to/tool && /usr/bin/python3 fetch_attendance_all.py >> cron_log.txt 2>&1"
-   ```
-   > [!TIP]
-   > `flock -n` ensures that if a previous sync is still running, a new one won't start, preventing duplicate processes.
+### Sync Modes
 
----
+#### `SYNC_MODE=local` (recommended for most setups)
 
-### 🪟 Windows (using Task Scheduler)
+- Uses `last_sync.json` to track the last pushed punch timestamp per device.
+- Pushes via direct `Employee Checkin` POST — looks up employee by `FRAPPE_EMPLOYEE_FIELD`.
+- **Frappe setup required**: Each employee must have their biometric user ID set in the `attendance_device_id` field (or whichever field `FRAPPE_EMPLOYEE_FIELD` points to).
+- **Frappe permission required**: The API user's role must have **permlevel 0** write access to the `time` field on Employee Checkin (`Customize Form → Employee Checkin → time → Permlevel: 0`).
 
-1. **Set up Task Scheduler**:
-   - Open **Task Scheduler** and click **Create Basic Task**.
-   - Name: `ZK_Biometric_Sync`.
-   - Trigger: **Daily** -> set any start time -> click Next.
-   - Action: **Start a program** -> Browse and select the `run_sync.bat` file in the tool folder.
-   - Click **Finish**.
+#### `SYNC_MODE=registry`
 
-2. **Configure Repeat Interval**:
-   - Right-click the new task -> **Properties**.
-   - **Triggers** tab -> Select the trigger -> **Edit**.
-   - Check **Repeat task every:** and set to `30 minutes`.
-   - Set **for a duration of:** to `Indefinitely`.
-3. **Ensure Process Safety**:
-   - Go to the **Settings** tab.
-   - Under "If the task is already running...", select **Do not start a new instance**.
+- Create ERPNext **Biometric Device Registration** doctype to manage devices and employee mappings.
+- Last sync timestamp is stored in the ERPNext record (no local `last_sync.json` needed).
 
 ---
 
-## 📷 Camera / NVR Discovery
+## Employee Mapping Setup (local mode)
 
-The tool can also locate IP cameras / NVRs (ZK, Hikvision, Dahua) on the same network — useful for diagnosing whether a CCTV unit is separate from the biometric terminals. It runs **ONVIF WS-Discovery** plus a TCP sweep of camera ports (`554/RTSP`, `8000`, `37777`, `8899/ONVIF`) and prints a ready-to-use `rtsp://` URL for each responder.
+1. In ERPNext, open **HR → Employee** for each employee.
+2. Find the **Attendance Device ID** field (or the field matching `FRAPPE_EMPLOYEE_FIELD`).
+3. Enter the employee's biometric user ID (shown in the tool output as `User ID`).
+4. Save.
+
+Employees without this field set will appear as `Pending: Not Found` in the tool output and be queued in `pending.json` for automatic retry once mapped.
+
+---
+
+## Frappe Permission Requirements
+
+The API user must have:
+
+| Permission | Where to set |
+|---|---|
+| Read/Write on **Employee Checkin** | Role → Permissions |
+| **Permlevel 0** on `time` field | Customize Form → Employee Checkin → `time` → Permlevel: 0 |
+| Read on **Employee** (for field lookup) | Role → Permissions |
+
+Without permlevel 0 on `time`, Frappe silently ignores the punch timestamp and stores the server's current time instead.
+
+---
+
+## Logs
+
+| File | Contents |
+|---|---|
+| `logs/success.log` | Successfully pushed records |
+| `logs/error.log` | Failed pushes with reason |
+
+Both rotate at midnight, keeping 30 days. Format:
+```
+2026-06-25 10:41:46 | device=CJOU231160072 | user=120 | name=Ankitpatil | punch=2026-06-24 19:24:37 | status=1
+```
+
+Common error reasons:
+- `Duplicate checkin (already exists in Frappe)` — already pushed, safely skipped
+- `Not Found: attendance_device_id=X` — employee not mapped in ERPNext (queued for retry)
+
+---
+
+## Automation (every 30 minutes)
+
+### Linux / macOS
 
 ```bash
-# via the main tool
+crontab -e
+```
+Add:
+```bash
+*/30 * * * * flock -n /tmp/zk_biometric.lock -c "cd /path/to/tool && python3 fetch_attendance_all.py >> /dev/null 2>&1"
+```
+
+### Windows (Task Scheduler)
+
+1. Create Basic Task → name: `ZK_Biometric_Sync`
+2. Trigger: Daily, repeat every 30 minutes, indefinitely
+3. Action: Start `run_sync.bat`
+4. Settings tab → "If task is already running" → **Do not start a new instance**
+
+---
+
+## Discovery
+
+How device discovery works on each run:
+
+1. ZKTeco-native **UDP broadcast probe** — finds any ZK device on the LAN regardless of subnet.
+2. **Previously cached IPs** (`.discovery_cache.json`).
+3. **Threaded subnet sweep** — TCP then ZK UDP `CMD_CONNECT` per host (fallback).
+
+If devices are on a different subnet and broadcast is blocked, add their subnet to `EXTRA_SUBNETS` or assign the PC a second IP in the device's subnet:
+
+```bash
+# Linux
+sudo ip addr add 192.168.1.250/24 dev eth0
+# Windows (admin)
+netsh interface ipv4 add address "Ethernet" 192.168.1.250 255.255.255.0
+```
+
+---
+
+## Camera / NVR Discovery
+
+```bash
 python3 fetch_attendance_all.py --cameras
-
-# or standalone
-python3 scan_network.py --cameras
 ```
 
-> [!NOTE]
-> This is a **separate mode** from biometric discovery — cameras and ZK terminals are scanned independently and never reported as one device.
+Runs ONVIF WS-Discovery + TCP sweep of camera ports (`554`, `8000`, `37777`, `8899`). Prints `rtsp://` URLs for found devices. Cameras and biometric terminals are scanned independently.
 
 ---
 
-## ❓ Troubleshooting
+## Troubleshooting
 
-- **No devices discovered**: Run the standalone discovery probe to diagnose:
-  ```bash
-  python3 zk_discover.py
-  ```
-  - **Finds the device** → discovery works; the main tool will use it.
-  - **Finds nothing, but PC and device are on different IP ranges** → broadcast may be blocked, or there is no route back from the device's subnet to the PC. Two fixes:
-    1. Add the device subnet to `EXTRA_SUBNETS` in `config.env` (works if a route exists).
-    2. **Guaranteed fix** — give the PC a second IP in the device's subnet so they share one subnet:
-       ```bash
-       # Windows (admin):
-       netsh interface ipv4 add address "Ethernet" 192.168.1.250 255.255.255.0
-       # Linux:
-       sudo ip addr add 192.168.1.250/24 dev eth0
-       # macOS:
-       sudo ifconfig en0 alias 192.168.1.250 255.255.255.0
-       ```
-- **Connection Timeout**: The device might be busy or the network is unstable. Try running the command again.
-- **Multi-Machine Sync**: If running from multiple locations, ensure each machine manages different devices/shifts via `SHIFT_DEVICE_MAP`.
-- **Duplicate Processes**: On Linux/macOS, `flock` handles this. On Windows, ensure the Task Scheduler "Do not start a new instance" setting is checked.
+| Symptom | Fix |
+|---|---|
+| No devices found | Run `python3 zk_discover.py` to diagnose |
+| Wrong time in Employee Checkin | Set `time` field permlevel=0 in Frappe (see Frappe Permission Requirements) |
+| `Not Found` for an employee | Set `attendance_device_id` in their ERPNext Employee record |
+| `Duplicate checkin` errors | Already pushed — safely ignored, not a real error |
+| `FRAPPE_SITE must use https://` | Config has `http://` URL — change to `https://` |
 
 ---
-*Note: This tool is intended for hardware provisioning and discovery.*
+
+## Security
+
+- `config.env` is **gitignored** — credentials are never committed.
+- HTTPS is **enforced** in code — the tool refuses to start if `FRAPPE_SITE` uses `http://`.
+- Dedup cache uses SHA-256 hashing.
+- `config.env` should have `chmod 600` permissions.
+
+---
+
+*This tool is intended for authorized use in hotel/enterprise attendance management systems.*

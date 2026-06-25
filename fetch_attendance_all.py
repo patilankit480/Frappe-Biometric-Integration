@@ -229,6 +229,7 @@ class UnifiedBiometricFetcher:
                 "user_id": str(att.user_id),
                 "timestamp": str(att.timestamp),
                 "status": att.status,
+                "punch": att.punch,
                 "name": name,
                 "attempts": 0,
             }
@@ -253,6 +254,7 @@ class UnifiedBiometricFetcher:
             fake.user_id = rec["user_id"]
             fake.timestamp = datetime.strptime(rec["timestamp"], "%Y-%m-%d %H:%M:%S")
             fake.status = rec.get("status", 1)
+            fake.punch = rec.get("punch", 0)
 
             success, msg = self.push_to_frappe_fallback(fake, rec["device_sn"], "retry")
             rec["attempts"] = rec.get("attempts", 0) + 1
@@ -269,6 +271,22 @@ class UnifiedBiometricFetcher:
             print(f"[*] Resolved {len(resolved)} pending record(s).")
 
     # ── Logging ───────────────────────────────────────────────────────────────
+    def _get_log_type(self, att):
+        """Return Frappe log_type based on PUNCH_DIRECTION config and device punch field."""
+        direction = self.config.get('PUNCH_DIRECTION', 'auto').strip().lower()
+        if direction == 'in':
+            return 'IN'
+        if direction == 'out':
+            return 'OUT'
+        if direction == 'none':
+            return ''
+        # auto: use att.punch field (same mapping as official Frappe biometric tool)
+        if att.punch in [0, 3, 4]:
+            return 'IN'
+        if att.punch in [1, 2, 5]:
+            return 'OUT'
+        return ''
+
     def _log_push(self, success, att, device_sn, msg="", name=""):
         """Write one structured line to logs/success.log or logs/error.log."""
         try:
@@ -305,14 +323,7 @@ class UnifiedBiometricFetcher:
         if not site:
             return False, "Config Missing (Site)"
 
-        in_values = [0, 3, 4]
-        out_values = [1, 2, 5]
-        if att.status in in_values:
-            log_type = "IN"
-        elif att.status in out_values:
-            log_type = "OUT"
-        else:
-            log_type = ""
+        log_type = self._get_log_type(att)
 
         device_id_str = f"{device_id} (SN:{device_sn})" if device_id and device_id != "N/A" else device_sn
 
@@ -480,18 +491,7 @@ class UnifiedBiometricFetcher:
             return False, "Config Missing (Site/Keys)"
 
         # Mapping ZK Punch Types to ERPNext IN/OUT
-        # 0: Check-In, 1: Check-Out, 4: OT-In, 5: OT-Out
-        # We'll follow the reference script logic
-        in_values = [0, 3, 4]
-        out_values = [1, 2, 5]
-        
-        if att.status in in_values:
-            log_type = "IN"
-        elif att.status in out_values:
-            log_type = "OUT"
-        else:
-            # If log type is not recognized or machine returns empty/None
-            log_type = ""
+        log_type = self._get_log_type(att)
 
         # Combine Machine ID and Serial Number as requested
         device_id_str = f"{device_id} (SN:{device_sn})" if device_id and device_id != "N/A" else device_sn
@@ -546,14 +546,7 @@ class UnifiedBiometricFetcher:
         site = self.config.get('FRAPPE_SITE')
         fieldname = self.config.get('FRAPPE_EMPLOYEE_FIELD', 'attendance_device_id')
 
-        in_values = [0, 3, 4]
-        out_values = [1, 2, 5]
-        if att.status in in_values:
-            log_type = "IN"
-        elif att.status in out_values:
-            log_type = "OUT"
-        else:
-            log_type = ""
+        log_type = self._get_log_type(att)
 
         try:
             # 1. Lookup employee
@@ -919,20 +912,15 @@ class UnifiedBiometricFetcher:
 
                 for att in attendance:
                     u_name = user_map.get(att.user_id, "Unknown")
-                    in_values = [0, 3, 4]
-                    out_values = [1, 2, 5]
-                    if att.status in in_values:
-                        status_label = "IN"
-                    elif att.status in out_values:
-                        status_label = "OUT"
-                    else:
-                        status_label = ""
+                    status_label = self._get_log_type(att) or "—"
                     row = f"    {att.user_id:<10} | {u_name[:25]:<25} | {str(att.timestamp):<25} | {status_label:<8}"
                     
                     if not self.no_push:
                         # Skip if already pushed (local dedup — no Frappe query)
                         if self._is_duplicate(sn, att.user_id, att.timestamp):
                             push_status = "Skip: cached"
+                            if not latest_timestamp or att.timestamp > latest_timestamp:
+                                latest_timestamp = att.timestamp
                             row += f" | {push_status}"
                             output.append(row)
                             continue

@@ -109,6 +109,13 @@ venv.bak/
 
 # Local runtime / session files
 .discovery_cache.json
+.dedup_cache.json
+pending.json
+last_sync.json
+
+# Credentials — never commit, copy from config.env.example
+*.env
+config.env
 .remember/
 .omc/
 .agents/

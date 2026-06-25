@@ -17,8 +17,34 @@ import threading
 import requests
 import json
 import time
+import logging
+import hashlib
+from logging.handlers import TimedRotatingFileHandler
 
 CACHE_FILE = ".discovery_cache.json"
+DEDUP_CACHE_FILE = ".dedup_cache.json"
+PENDING_FILE = "pending.json"
+
+def _setup_sync_loggers(log_dir):
+    """Return (success_logger, error_logger) with midnight-rotating file handlers (30 days)."""
+    os.makedirs(log_dir, exist_ok=True)
+    fmt = logging.Formatter("%(asctime)s | %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+
+    def _make(name, filename):
+        logger = logging.getLogger(name)
+        if not logger.handlers:
+            h = TimedRotatingFileHandler(
+                os.path.join(log_dir, filename),
+                when="midnight",
+                backupCount=30,
+                encoding="utf-8",
+            )
+            h.setFormatter(fmt)
+            logger.addHandler(h)
+            logger.setLevel(logging.INFO)
+        return logger
+
+    return _make("sync.success", "success.log"), _make("sync.error", "error.log")
 
 class UnifiedBiometricFetcher:
     def __init__(self, port=4370, timeout=1.0, password=0, no_push=False):
@@ -40,6 +66,7 @@ class UnifiedBiometricFetcher:
         self.shift_sync_cache = {}  # Fallback cache for Shift Type sync timestamps
         self.device_registry = {}   # Primary: devices registered in ERPNext, keyed by serial_number
         self.discovery_cache = self.load_discovery_cache()
+        self._dedup_cache = self._load_dedup_cache()
         self.session = requests.Session()
         if self.config.get('API_KEY') and self.config.get('API_SECRET'):
             self.session.headers.update({
@@ -47,9 +74,15 @@ class UnifiedBiometricFetcher:
                 "Content-Type": "application/json",
                 "Accept": "application/json"
             })
-            # Increase connection pool size for concurrent pushes
+            # Enforce HTTPS — refuse to send credentials over plain HTTP
+            site = self.config.get('FRAPPE_SITE', '')
+            if site and not site.startswith('https://'):
+                raise ValueError(
+                    f"FRAPPE_SITE must use https:// (got: {site!r}). "
+                    "Refusing to send API credentials over insecure transport."
+                )
+            # Increase connection pool size for concurrent pushes (HTTPS only)
             adapter = requests.adapters.HTTPAdapter(pool_connections=20, pool_maxsize=20)
-            self.session.mount("http://", adapter)
             self.session.mount("https://", adapter)
         # Load device registry from ERPNext — replaces SHIFT_DEVICE_MAP in config.env
         self.device_registry = self._load_device_registry()
@@ -106,6 +139,149 @@ class UnifiedBiometricFetcher:
             print(f"[!] Error updating device sync status: {e}")
         return False
 
+    LAST_SYNC_FILE = "last_sync.json"
+
+    def _get_local_last_sync(self, device_sn):
+        """Read last_sync timestamp for device from local last_sync.json."""
+        try:
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), self.LAST_SYNC_FILE)
+            if os.path.exists(path):
+                with open(path) as f:
+                    data = json.load(f)
+                raw = data.get(device_sn)
+                if raw:
+                    return datetime.strptime(raw, "%Y-%m-%d %H:%M:%S")
+        except Exception:
+            pass
+        return None
+
+    def _set_local_last_sync(self, device_sn, timestamp):
+        """Write last_sync timestamp for device to local last_sync.json."""
+        try:
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), self.LAST_SYNC_FILE)
+            data = {}
+            if os.path.exists(path):
+                with open(path) as f:
+                    data = json.load(f)
+            data[device_sn] = str(timestamp)
+            with open(path, 'w') as f:
+                json.dump(data, f, indent=2)
+            print(f"[*] Saved last_sync for {device_sn} → {timestamp}")
+        except Exception as e:
+            print(f"[!] Could not save last_sync.json: {e}")
+
+    # ── Dedup cache (local, no Frappe query needed) ──────────────────────────
+    def _dedup_key(self, device_sn, user_id, timestamp):
+        raw = f"{device_sn}|{user_id}|{timestamp}"
+        return hashlib.sha1(raw.encode()).hexdigest()
+
+    def _load_dedup_cache(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), DEDUP_CACHE_FILE)
+        try:
+            if os.path.exists(path):
+                with open(path) as f:
+                    return set(json.load(f))
+        except Exception:
+            pass
+        return set()
+
+    def _save_dedup_cache(self, cache):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), DEDUP_CACHE_FILE)
+        try:
+            # Prune to last 100k entries to prevent unbounded growth
+            entries = list(cache)[-100_000:]
+            with open(path, 'w') as f:
+                json.dump(entries, f)
+        except Exception:
+            pass
+
+    def _is_duplicate(self, device_sn, user_id, timestamp):
+        return self._dedup_key(device_sn, user_id, timestamp) in self._dedup_cache
+
+    def _mark_pushed(self, device_sn, user_id, timestamp):
+        self._dedup_cache.add(self._dedup_key(device_sn, user_id, timestamp))
+
+    # ── Pending retry queue ───────────────────────────────────────────────────
+    def _load_pending(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), PENDING_FILE)
+        try:
+            if os.path.exists(path):
+                with open(path) as f:
+                    return json.load(f)
+        except Exception:
+            pass
+        return {}
+
+    def _save_pending(self, pending):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), PENDING_FILE)
+        try:
+            with open(path, 'w') as f:
+                json.dump(pending, f, indent=2)
+        except Exception:
+            pass
+
+    def _add_pending(self, device_sn, att, name=""):
+        pending = self._load_pending()
+        key = self._dedup_key(device_sn, att.user_id, att.timestamp)
+        if key not in pending:
+            pending[key] = {
+                "device_sn": device_sn,
+                "user_id": str(att.user_id),
+                "timestamp": str(att.timestamp),
+                "status": att.status,
+                "name": name,
+                "attempts": 0,
+            }
+            self._save_pending(pending)
+
+    def _retry_pending(self):
+        """Retry all pending records. Remove successes, increment attempt count."""
+        pending = self._load_pending()
+        if not pending:
+            return
+        print(f"[*] Retrying {len(pending)} pending record(s)...")
+        resolved = []
+        for key, rec in pending.items():
+            if rec.get("attempts", 0) >= 10:
+                resolved.append(key)  # Give up after 10 attempts
+                continue
+
+            class _FakeAtt:
+                pass
+
+            fake = _FakeAtt()
+            fake.user_id = rec["user_id"]
+            fake.timestamp = datetime.strptime(rec["timestamp"], "%Y-%m-%d %H:%M:%S")
+            fake.status = rec.get("status", 1)
+
+            success, msg = self.push_to_frappe_fallback(fake, rec["device_sn"], "retry")
+            rec["attempts"] = rec.get("attempts", 0) + 1
+            if success:
+                self._mark_pushed(rec["device_sn"], rec["user_id"], fake.timestamp)
+                resolved.append(key)
+                print(f"    [+] Retry OK: {rec['name']} @ {rec['timestamp']}")
+            else:
+                print(f"    [-] Retry fail ({rec['attempts']}/10): {rec['name']} — {msg}")
+        for key in resolved:
+            pending.pop(key, None)
+        self._save_pending(pending)
+        if resolved:
+            print(f"[*] Resolved {len(resolved)} pending record(s).")
+
+    # ── Logging ───────────────────────────────────────────────────────────────
+    def _log_push(self, success, att, device_sn, msg="", name=""):
+        """Write one structured line to logs/success.log or logs/error.log."""
+        try:
+            log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+            success_log, error_log = _setup_sync_loggers(log_dir)
+            line = f"device={device_sn} | user={att.user_id} | name={name} | punch={att.timestamp} | status={att.status}"
+            if success:
+                success_log.info(line)
+            else:
+                error_log.error(line + f" | reason={msg}")
+        except Exception:
+            pass
+
     def _get_employee_from_registry(self, sn, user_id):
         """
         Looks up the ERPNext Employee ID for a given ZK device user_id by checking
@@ -152,6 +328,18 @@ class UnifiedBiometricFetcher:
             url = f"{site.rstrip('/')}/api/resource/Employee Checkin"
             response = self.session.post(url, json=payload, timeout=10)
             if response.status_code in [200, 201]:
+                # PATCH time to ensure device punch time is saved
+                try:
+                    msg = response.json().get("data") or response.json().get("message", {})
+                    doc_name = msg.get("name") if isinstance(msg, dict) else (msg if isinstance(msg, str) else None)
+                    if doc_name:
+                        self.session.put(
+                            f"{site.rstrip('/')}/api/resource/Employee Checkin/{doc_name}",
+                            json={"time": str(att.timestamp)},
+                            timeout=10
+                        )
+                except Exception:
+                    pass
                 return True, "Success"
             err_msg = f"HTTP {response.status_code}"
             try:
@@ -313,7 +501,7 @@ class UnifiedBiometricFetcher:
             "employee_field_value": str(att.user_id),
             "timestamp": str(att.timestamp),
             "device_id": device_id_str,
-            "log_type": ""
+            "log_type": log_type
         }
 
 
@@ -354,62 +542,80 @@ class UnifiedBiometricFetcher:
         return self.push_to_frappe_fallback(att, device_sn, device_id)
 
     def push_to_frappe_fallback(self, att, device_sn, device_id):
-        """Fallback that looks up Employee first and then inserts Checkin"""
+        """Looks up Employee by attendance_device_id then POSTs Employee Checkin directly."""
         site = self.config.get('FRAPPE_SITE')
         fieldname = self.config.get('FRAPPE_EMPLOYEE_FIELD', 'attendance_device_id')
-        
+
+        in_values = [0, 3, 4]
+        out_values = [1, 2, 5]
+        if att.status in in_values:
+            log_type = "IN"
+        elif att.status in out_values:
+            log_type = "OUT"
+        else:
+            log_type = ""
+
         try:
-            # 1. Lookup employee ID
-            url_lookup = f"{site.rstrip('/')}/api/resource/Employee"
-            params = {
-                "filters": json.dumps([[fieldname, "=", str(att.user_id)]]),
-                "fields": json.dumps(["name"])
-            }
-            res_lookup = self.session.get(url_lookup, params=params, timeout=10)
-            
+            # 1. Lookup employee
+            res_lookup = self.session.get(
+                f"{site.rstrip('/')}/api/resource/Employee",
+                params={
+                    "filters": json.dumps([[fieldname, "=", str(att.user_id)]]),
+                    "fields": json.dumps(["name"])
+                },
+                timeout=10
+            )
             if res_lookup.status_code != 200:
                 return False, f"Lookup HTTP {res_lookup.status_code}"
-                
             data = res_lookup.json().get("data", [])
             if not data:
                 return False, f"Not Found: {fieldname}={att.user_id}"
-            
             employee_id = data[0]["name"]
-            
-            # 2. Create Checkin
-            url_checkin = f"{site.rstrip('/')}/api/resource/Employee Checkin"
-            # Combine Machine ID and Serial Number
-            device_id_str = f"{device_id} (SN:{device_sn})" if device_id and device_id != "N/A" else device_sn
 
+            # 2. POST Employee Checkin with device punch timestamp
+            device_id_str = f"{device_id} (SN:{device_sn})" if device_id and device_id != "N/A" else device_sn
             checkin_payload = {
                 "employee": employee_id,
-                "log_type": "",
+                "log_type": log_type,
                 "time": str(att.timestamp),
                 "device_id": device_id_str,
                 "plugin_name": "ZK-Biometric-Tool"
             }
-            
-            res_checkin = self.session.post(url_checkin, data=json.dumps(checkin_payload), timeout=10)
-            
+            res_checkin = self.session.post(
+                f"{site.rstrip('/')}/api/resource/Employee Checkin",
+                json=checkin_payload,
+                timeout=10
+            )
             if res_checkin.status_code in [200, 201]:
-                return True, "Success (Manual)"
-            
-            # If manual insert fails, get the error message from Frappe
-            err_msg = "Unknown Error"
+                # PATCH time to ensure device punch time is saved
+                # (some HRMS validate hooks override time with now() on insert)
+                try:
+                    msg = res_checkin.json().get("data") or res_checkin.json().get("message", {})
+                    doc_name = msg.get("name") if isinstance(msg, dict) else (msg if isinstance(msg, str) else None)
+                    if doc_name:
+                        self.session.put(
+                            f"{site.rstrip('/')}/api/resource/Employee Checkin/{doc_name}",
+                            json={"time": str(att.timestamp)},
+                            timeout=10
+                        )
+                except Exception:
+                    pass
+                return True, "Success"
+
+            if res_checkin.status_code == 417:
+                return False, "Duplicate checkin (already exists in Frappe)"
+            err_msg = f"HTTP {res_checkin.status_code}"
             try:
                 server_msgs = res_checkin.json().get('_server_messages', '[]')
                 if isinstance(server_msgs, str):
                     msgs = json.loads(server_msgs)
-                    err_msg = msgs[0].get('message', 'No msg') if msgs else "Empty server msgs"
-                else:
-                    err_msg = f"HTTP {res_checkin.status_code}"
-            except:
-                err_msg = f"HTTP {res_checkin.status_code}"
-                
-            return False, f"Push Fail: {err_msg[:20]}"
-            
+                    err_msg = msgs[0].get('message', err_msg) if msgs else err_msg
+            except Exception:
+                pass
+            return False, err_msg[:40]
+
         except Exception as e:
-            return False, f"Fallback Exception: {str(e)[:20]}"
+            return False, str(e)[:40]
 
     def get_last_sync_from_erpnext(self, shift_type):
         """Fetches the last_sync_of_checkin from the specified Shift Type in ERPNext"""
@@ -575,6 +781,13 @@ class UnifiedBiometricFetcher:
                             if shift not in shift_max_ts or latest_ts > shift_max_ts[shift]:
                                 shift_max_ts[shift] = latest_ts
 
+        # Retry pending records from previous runs (employee may now be mapped)
+        if not getattr(self, 'no_push', True):
+            self._retry_pending()
+
+        # Persist dedup cache after all devices processed
+        self._save_dedup_cache(self._dedup_cache)
+
         return len(found_ips), success_count, shift_max_ts
 
     def fetch_data_from_device(self, ip, date_filter=None, cmd_args=None):
@@ -607,16 +820,27 @@ class UnifiedBiometricFetcher:
             except:
                 pass
             
-            # 2. Determine actual date filter using ERPNext device registry (primary)
-            #    or SHIFT_DEVICE_MAP fallback (legacy).
+            # 2. Determine actual date filter.
+            #    Priority: local (last_sync.json) → registry (ERPNext) → legacy (Shift Type)
             actual_filter = date_filter
             is_explicit_date = cmd_args and (cmd_args.today or cmd_args.all or cmd_args.yesterday)
-            using_registry = sn in self.device_registry
-            device_shifts = []  # Populated only in legacy (non-registry) path
+            sync_mode = self.config.get('SYNC_MODE', '').strip().lower()
+            using_local = sync_mode == 'local'
+            using_registry = (not using_local) and (sn in self.device_registry)
+            device_shifts = []
 
             if not is_explicit_date:
-                if using_registry:
-                    # PRIMARY PATH — use last_sync from Biometric Device Registration
+                if using_local:
+                    # LOCAL MODE — last_sync stored in last_sync.json per device SN
+                    local_ts = self._get_local_last_sync(sn)
+                    if local_ts:
+                        actual_filter = local_ts
+                        print(f"[*] [{sn}] Incremental sync from last_sync.json: {actual_filter}")
+                    else:
+                        actual_filter = None
+                        print(f"[!] [{sn}] No last_sync in last_sync.json. Fetching ALL records.")
+                elif using_registry:
+                    # REGISTRY PATH — use last_sync from Biometric Device Registration
                     last_sync_str = self.device_registry[sn].get("last_sync")
                     if last_sync_str:
                         try:
@@ -625,7 +849,7 @@ class UnifiedBiometricFetcher:
                         except ValueError:
                             actual_filter = None
                     else:
-                        actual_filter = None  # Never synced — fetch all
+                        actual_filter = None
                         print(f"[!] [{sn}] Device has never been synced. Fetching ALL records.")
                 else:
                     # LEGACY FALLBACK — use earliest last_sync_of_checkin from Shift Types
@@ -706,8 +930,16 @@ class UnifiedBiometricFetcher:
                     row = f"    {att.user_id:<10} | {u_name[:25]:<25} | {str(att.timestamp):<25} | {status_label:<8}"
                     
                     if not self.no_push:
-                        if using_registry:
-                            # PRIMARY: resolve employee from Device Mapping child table only
+                        # Skip if already pushed (local dedup — no Frappe query)
+                        if self._is_duplicate(sn, att.user_id, att.timestamp):
+                            push_status = "Skip: cached"
+                            row += f" | {push_status}"
+                            output.append(row)
+                            continue
+
+                        if using_local:
+                            success, msg = self.push_to_frappe_fallback(att, sn, device_id)
+                        elif using_registry:
                             employee_id = self._get_employee_from_registry(sn, att.user_id)
                             if employee_id:
                                 success, msg = self.push_checkin_with_known_employee(
@@ -716,14 +948,30 @@ class UnifiedBiometricFetcher:
                             else:
                                 success, msg = False, "Not in mapping table"
                         else:
-                            # LEGACY: resolve employee via Employee doctype field
                             success, msg = self.push_to_frappe(att, sn, device_id)
+
                         if success:
                             push_status = "OK"
+                            self._mark_pushed(sn, att.user_id, att.timestamp)
                             if not latest_timestamp or att.timestamp > latest_timestamp:
                                 latest_timestamp = att.timestamp
+                        elif "Duplicate checkin" in msg:
+                            # Already in Frappe — treat as success for dedup purposes
+                            push_status = "Skip: duplicate"
+                            self._mark_pushed(sn, att.user_id, att.timestamp)
+                            if not latest_timestamp or att.timestamp > latest_timestamp:
+                                latest_timestamp = att.timestamp
+                        elif "Not Found" in msg:
+                            # Employee not mapped — queue for retry
+                            push_status = f"Pending: {msg[:15]}..."
+                            self._add_pending(sn, att, name=u_name)
+                            self._log_push(False, att, sn, msg, name=u_name)
                         else:
                             push_status = f"Fail: {msg[:15]}..."
+                            self._log_push(False, att, sn, msg, name=u_name)
+
+                        if success:
+                            self._log_push(True, att, sn, msg, name=u_name)
                         row += f" | {push_status}"
                     output.append(row)
                 
@@ -741,10 +989,14 @@ class UnifiedBiometricFetcher:
             # records were already dropped above, so latest_timestamp can never be
             # poisoned (e.g. a 2033 glitch can no longer reach this value).
             if not self.no_push and latest_timestamp:
-                if using_registry:
+                if using_local:
+                    # LOCAL PATH — persist watermark to last_sync.json
+                    self._set_local_last_sync(sn, latest_timestamp)
+                    return True, latest_timestamp, []
+                elif using_registry:
                     # PRIMARY PATH — update Biometric Device Registration record
                     self.update_device_sync_status(sn, latest_timestamp)
-                    return True, latest_timestamp, []  # No Shift Type update needed
+                    return True, latest_timestamp, []
                 # LEGACY PATH — return device_shifts so main() updates Shift Type(s)
             return True, latest_timestamp, device_shifts if not using_registry else []
 
